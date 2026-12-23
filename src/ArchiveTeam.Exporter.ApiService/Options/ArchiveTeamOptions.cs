@@ -17,6 +17,9 @@ public class ArchiveTeamOptions
 
     public int StatsCacheDurationMinutes { get; set; } = 1;
 
+    [Range(0, 100)]
+    public int LeaderboardNeighbors { get; set; } = 3;
+
     public TimeSpan ProjectsCacheDuration => TimeSpan.FromMinutes(ProjectsCacheDurationMinutes);
 
     public TimeSpan StatsCacheDuration => TimeSpan.FromMinutes(StatsCacheDurationMinutes);
