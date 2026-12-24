@@ -15,6 +15,7 @@ var username = Environment.GetEnvironmentVariable("USERNAME");
 var projects = Environment.GetEnvironmentVariable("PROJECTS");
 var projectCacheTtl = Environment.GetEnvironmentVariable("PROJECT_CACHE_TTL");
 var statsCacheTtl = Environment.GetEnvironmentVariable("STATS_CACHE_TTL");
+var leaderboardNeighbors = Environment.GetEnvironmentVariable("LEADERBOARD_NEIGHBORS");
 
 var inMemoryConfig = new Dictionary<string, string?>();
 
@@ -36,6 +37,11 @@ if (!string.IsNullOrEmpty(projectCacheTtl))
 if (!string.IsNullOrEmpty(statsCacheTtl))
 {
     inMemoryConfig[$"{ArchiveTeamOptions.SectionName}:StatsCacheDurationMinutes"] = statsCacheTtl;
+}
+
+if (!string.IsNullOrEmpty(leaderboardNeighbors))
+{
+    inMemoryConfig[$"{ArchiveTeamOptions.SectionName}:LeaderboardNeighbors"] = leaderboardNeighbors;
 }
 
 if (inMemoryConfig.Count > 0)

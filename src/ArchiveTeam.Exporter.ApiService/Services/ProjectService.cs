@@ -11,6 +11,9 @@ namespace ArchiveTeam.Exporter.ApiService.Services;
 
 public class ProjectService : IProjectService
 {
+    // Static because the gauges are process-wide while this service is created per request.
+    private static readonly Lock LeaderboardLock = new();
+
     private readonly HttpClient _httpClient;
     private readonly ArchiveTeamOptions _options;
     private readonly ILogger<ProjectService> _logger;
@@ -22,6 +25,10 @@ public class ProjectService : IProjectService
     private readonly Gauge _projectTotalBytesGauge;
     private readonly Gauge _projectUserBytesGauge;
     private readonly Gauge _projectUserItemsGauge;
+    private readonly Gauge _projectUserRankGauge;
+    private readonly Gauge _projectDownloadersGauge;
+    private readonly Gauge _leaderboardBytesGauge;
+    private readonly Gauge _leaderboardRankGauge;
     private readonly Gauge _cacheLastRefreshGauge;
     private readonly IMemoryCache _memoryCache;
     private readonly SemaphoreSlim _cacheLock = new(1, 1);
@@ -108,6 +115,42 @@ public class ProjectService : IProjectService
             .CreateGauge(
                 "archiveteam_project_user_items",
                 "Items downloaded by user for project. Data is cached; see archiveteam_cache_last_refresh_timestamp_seconds for cache age.",
+                new GaugeConfiguration
+                {
+                    LabelNames = ["name", "username"]
+                });
+
+        _projectUserRankGauge = Metrics
+            .CreateGauge(
+                "archiveteam_project_user_rank",
+                "User's rank in the project by bytes downloaded; 1 is the top. Data is cached; see archiveteam_cache_last_refresh_timestamp_seconds for cache age.",
+                new GaugeConfiguration
+                {
+                    LabelNames = ["name", "username"]
+                });
+
+        _projectDownloadersGauge = Metrics
+            .CreateGauge(
+                "archiveteam_project_downloaders",
+                "Number of downloaders on the project leaderboard. Data is cached; see archiveteam_cache_last_refresh_timestamp_seconds for cache age.",
+                new GaugeConfiguration
+                {
+                    LabelNames = ["name"]
+                });
+
+        _leaderboardBytesGauge = Metrics
+            .CreateGauge(
+                "archiveteam_project_leaderboard_bytes",
+                "Bytes downloaded by the user and their nearest neighbors on the project leaderboard. Data is cached; see archiveteam_cache_last_refresh_timestamp_seconds for cache age.",
+                new GaugeConfiguration
+                {
+                    LabelNames = ["name", "username"]
+                });
+
+        _leaderboardRankGauge = Metrics
+            .CreateGauge(
+                "archiveteam_project_leaderboard_rank",
+                "Rank by bytes downloaded of the user and their nearest neighbors on the project leaderboard. Data is cached; see archiveteam_cache_last_refresh_timestamp_seconds for cache age.",
                 new GaugeConfiguration
                 {
                     LabelNames = ["name", "username"]
@@ -237,10 +280,67 @@ public class ProjectService : IProjectService
                         .WithLabels(name, SanitizeLabel(_options.Username))
                         .Set(userItems);
                 }
+
+                lock (LeaderboardLock)
+                {
+                    UpdateLeaderboard(name, stats);
+                }
             }
         }
 
         return projects;
+    }
+
+    private void UpdateLeaderboard(string projectName, ProjectStatsResponse stats)
+    {
+        var leaderboard = Leaderboard.Rank(stats.DownloaderBytes);
+        var userIndex = Array.FindIndex(leaderboard, e => e.Username == _options.Username);
+
+        _projectDownloadersGauge
+            .WithLabels(projectName)
+            .Set(leaderboard.Length);
+
+        var username = SanitizeLabel(_options.Username);
+        if (userIndex >= 0)
+        {
+            _projectUserRankGauge
+                .WithLabels(projectName, username)
+                .Set(leaderboard[userIndex].Rank);
+        }
+        else
+        {
+            _projectUserRankGauge.RemoveLabelled(projectName, username);
+        }
+
+        LeaderboardEntry[] visible = [];
+        if (userIndex >= 0 && _options.LeaderboardNeighbors > 0)
+        {
+            var first = Math.Max(0, userIndex - _options.LeaderboardNeighbors);
+            var end = Math.Min(leaderboard.Length, userIndex + _options.LeaderboardNeighbors + 1);
+            visible = leaderboard[first..end];
+        }
+
+        // Usernames are deliberately not sanitized here: stripping punctuation could merge two people.
+        foreach (var entry in visible)
+        {
+            _leaderboardBytesGauge.WithLabels(projectName, entry.Username).Set(entry.Bytes);
+            _leaderboardRankGauge.WithLabels(projectName, entry.Username).Set(entry.Rank);
+        }
+
+        var visibleUsernames = visible.Select(e => e.Username).ToHashSet();
+        RemoveStaleUsers(_leaderboardBytesGauge, projectName, visibleUsernames);
+        RemoveStaleUsers(_leaderboardRankGauge, projectName, visibleUsernames);
+    }
+
+    private static void RemoveStaleUsers(Gauge gauge, string projectName, HashSet<string> visibleUsernames)
+    {
+        foreach (var labels in gauge.GetAllLabelValues())
+        {
+            if (labels[0] == projectName && !visibleUsernames.Contains(labels[1]))
+            {
+                gauge.RemoveLabelled(labels);
+            }
+        }
     }
 
     private static string SanitizeLabel(string value)
