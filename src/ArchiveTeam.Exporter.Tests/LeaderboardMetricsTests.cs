@@ -106,6 +106,38 @@ public class LeaderboardMetricsTests
             Leaderboard(lines, "rank"));
     }
 
+    [Fact]
+    public async Task ConcurrentScrapesNeverMixTwoSnapshots()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        string[] BoardOf(string prefix) => [.. Enumerable.Range(1, 50).Select(i => $"{prefix}{i:00}"), "me"];
+        string[] boardA = BoardOf("a"), boardB = BoardOf("b");
+        using var cacheA = new MemoryCache(new MemoryCacheOptions());
+        using var cacheB = new MemoryCache(new MemoryCacheOptions());
+        using var clientA = CreateClient(boardA.ToDictionary(u => u, u => u == "me" ? 1.0 : 2.0));
+        using var clientB = CreateClient(boardB.ToDictionary(u => u, u => u == "me" ? 1.0 : 2.0));
+        var options = new ArchiveTeamOptions { Username = "me", Projects = _project, LeaderboardNeighbors = 100 };
+        var serviceA = CreateService(clientA, cacheA, options);
+        var serviceB = CreateService(clientB, cacheB, options);
+        using var barrier = new Barrier(2);
+
+        Task Scrape(ProjectService service) => Task.Run(async () =>
+        {
+            barrier.SignalAndWait(cancellationToken);
+            await service.GetProjectGaugesAsync(cancellationToken);
+        }, cancellationToken);
+
+        for (var i = 0; i < 200; i++)
+        {
+            await Task.WhenAll(Scrape(serviceA), Scrape(serviceB));
+
+            var users = Leaderboard(await ExportAsync(cancellationToken), "rank")
+                .Select(l => l.Split("username=\"")[1].Split('"')[0])
+                .ToHashSet();
+            Assert.True(users.SetEquals(boardA) || users.SetEquals(boardB), $"Mixed leaderboard: {string.Join(",", users)}");
+        }
+    }
+
     [Theory]
     [InlineData(-1, false)]
     [InlineData(0, true)]
@@ -137,16 +169,21 @@ public class LeaderboardMetricsTests
             options.LeaderboardNeighbors = n;
         }
 
-        using var httpClient = new HttpClient(new StubHandler(JsonSerializer.Serialize(new { downloader_bytes = bytes })));
+        using var httpClient = CreateClient(bytes);
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var service = new ProjectService(
-            httpClient,
-            Microsoft.Extensions.Options.Options.Create(options),
-            NullLogger<ProjectService>.Instance,
-            cache);
+        await CreateService(httpClient, cache, options).GetProjectGaugesAsync(cancellationToken);
 
-        await service.GetProjectGaugesAsync(cancellationToken);
+        return await ExportAsync(cancellationToken);
+    }
 
+    private static HttpClient CreateClient(Dictionary<string, double> bytes) =>
+        new(new StubHandler(JsonSerializer.Serialize(new { downloader_bytes = bytes })));
+
+    private static ProjectService CreateService(HttpClient httpClient, IMemoryCache cache, ArchiveTeamOptions options) =>
+        new(httpClient, Microsoft.Extensions.Options.Options.Create(options), NullLogger<ProjectService>.Instance, cache);
+
+    private static async Task<string[]> ExportAsync(CancellationToken cancellationToken)
+    {
         using var stream = new MemoryStream();
         await Metrics.DefaultRegistry.CollectAndExportAsTextAsync(stream, cancellationToken);
         return Encoding.UTF8.GetString(stream.ToArray()).Split('\n');

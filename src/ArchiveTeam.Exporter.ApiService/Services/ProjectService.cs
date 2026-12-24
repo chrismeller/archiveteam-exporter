@@ -11,6 +11,9 @@ namespace ArchiveTeam.Exporter.ApiService.Services;
 
 public class ProjectService : IProjectService
 {
+    // Static because the gauges are process-wide while this service is created per request.
+    private static readonly Lock LeaderboardLock = new();
+
     private readonly HttpClient _httpClient;
     private readonly ArchiveTeamOptions _options;
     private readonly ILogger<ProjectService> _logger;
@@ -278,7 +281,10 @@ public class ProjectService : IProjectService
                         .Set(userItems);
                 }
 
-                UpdateLeaderboard(name, stats);
+                lock (LeaderboardLock)
+                {
+                    UpdateLeaderboard(name, stats);
+                }
             }
         }
 
